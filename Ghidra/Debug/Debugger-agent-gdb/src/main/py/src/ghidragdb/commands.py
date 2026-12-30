@@ -762,7 +762,7 @@ def ghidra_trace_remove_obj(path: str, *, is_mi: bool, from_tty: bool = True,
 
 def to_bytes(value: gdb.Value, type: gdb.Type) -> bytes:
     min, max = type.range()
-    return bytes(int(value[i]) for i in range(min, max + 1))
+    return bytes(int(value[i]) & 0xff for i in range(min, max + 1))
 
 
 def to_string(value: gdb.Value, type: gdb.Type, encoding: str,
@@ -891,10 +891,10 @@ def ghidra_trace_set_value(path: str, key: str, value: str,
 @cmd('ghidra trace retain-values', '-ghidra-trace-retain-values',
      gdb.COMMAND_DATA, True)
 def ghidra_trace_retain_values(path: str, *keys, is_mi: bool, **kwargs) -> None:
-    """Retain only those keys listed, settings all others to null.
+    """Retain only the listed keys, setting all others of the selected kind to null.
 
-    Takes a list of keys to retain. The first argument may optionally be one of
-    the following:
+    With no keys, clear all values of the selected kind. The first argument
+    after the path may optionally be one of the following:
 
         --elements To set all other elements to null (default)
         --attributes To set all other attributes to null
@@ -907,17 +907,11 @@ def ghidra_trace_retain_values(path: str, *keys, is_mi: bool, **kwargs) -> None:
 
     trace, tx = STATE.require_tx()
     kinds = 'elements'
-    if keys[0] == '--elements':
-        kinds = 'elements'
+    if keys and keys[0].startswith('--'):
+        kinds = keys[0][2:]
+        if kinds not in ('elements', 'attributes', 'both'):
+            raise gdb.GdbError("Invalid argument: " + keys[0])
         keys = keys[1:]
-    elif keys[0] == '--attributes':
-        kinds = 'attributes'
-        keys = keys[1:]
-    elif keys[0] == '--both':
-        kinds = 'both'
-        keys = keys[1:]
-    elif keys[0].startswith('--'):
-        raise gdb.GdbError("Invalid argument: " + keys[0])
     trace.proxy_object_path(path).retain_values(keys, kinds=kinds)
 
 
@@ -1381,7 +1375,7 @@ def compute_thread_display(t: gdb.InferiorThread) -> str:
     return line
 
 
-def put_threads() -> None:
+def put_threads(*, include_details: bool = True) -> None:
     trace = STATE.require_trace()
     radix = gdb.parameter('output-radix')
     inf = gdb.selected_inferior()
@@ -1391,13 +1385,18 @@ def put_threads() -> None:
         tobj = trace.create_object(tpath)
         keys.append(THREAD_KEY_PATTERN.format(tnum=t.num))
         tobj.set_value('State', convert_state(t))
-        tobj.set_value('Name', t.name)
         tid = convert_tid(t.ptid)
         tobj.set_value('TID', tid)
         tidstr = ('0x{:x}' if radix ==
                   16 else '0{:o}' if radix == 8 else '{}').format(tid)
-        tobj.set_value('_short_display', f'[{inf.num}.{t.num}:{tidstr}]')
-        tobj.set_value('_display', compute_thread_display(t))
+        short_display = f'[{inf.num}.{t.num}:{tidstr}]'
+        tobj.set_value('_short_display', short_display)
+        try:
+            display = compute_thread_display(t)
+        except gdb.error:
+            # During attach, GDB may reject 'info thread' while a thread is running.
+            display = short_display
+        tobj.set_value('_display', display)
         tobj.insert()
         stackobj = trace.create_object(tpath+".Stack")
         stackobj.insert()

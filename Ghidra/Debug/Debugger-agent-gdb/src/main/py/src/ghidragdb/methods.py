@@ -40,8 +40,10 @@ def no_pagination() -> Generator[None, None, None]:
 def no_confirm() -> Generator[None, None, None]:
     before = gdb.parameter('confirm')
     util.set_bool_param('confirm', False)
-    yield
-    util.set_bool_param('confirm', bool(before))
+    try:
+        yield
+    finally:
+        util.set_bool_param('confirm', bool(before))
 
 
 class GdbExecutor(Executor):
@@ -473,7 +475,10 @@ def activate_inferior(inferior: Process) -> None:
 @REGISTRY.method(action='activate', display="Activate Thread")
 def activate_thread(thread: Thread) -> None:
     """Switch to the thread."""
-    find_thread_by_obj(thread).switch()
+    t = find_thread_by_obj(thread)
+    t.switch()
+    if t.is_stopped():
+        hooks.on_thread_selected(None)
 
 
 @REGISTRY.method(action='activate', display="Activate Frame")

@@ -38,7 +38,7 @@ from google.protobuf.internal.containers import (
     RepeatedCompositeFieldContainer as RCFC)
 
 from . import sch
-from .util import send_delimited, recv_delimited
+from .util import ProtocolError, TraceRmiError, send_delimited, recv_delimited
 
 
 # This need not be incremented every Ghidra release. When a breaking protocol
@@ -63,14 +63,6 @@ class RemoteResult(Future[U], Generic[T, U]):
         super().__init__()
         self.field_name: str = field_name
         self.handler: Callable[[T], U] = handler
-
-
-class TraceRmiError(Exception):
-    pass
-
-
-class ProtocolError(Exception):
-    pass
 
 
 @dataclass(frozen=True)
@@ -278,8 +270,10 @@ class Trace(Generic[E]):
     def open_tx(self, description: str,
                 undoable: bool = False) -> Generator['Transaction', None, None]:
         tx = self.start_tx(description, undoable)
-        yield tx
-        tx.commit()
+        try:
+            yield tx
+        finally:
+            tx.commit()
 
     def _end_tx(self, txid: int, abort: bool) -> Union[
             None, RemoteResult[Any, None]]:
@@ -992,7 +986,11 @@ class Client(object):
         """
 
         batch = self.start_batch()
-        yield batch
+        try:
+            yield batch
+        except:
+            self.end_batch()
+            raise
         return self.end_batch()
 
     def _batch_or_now(self, root: bufs.RootMessage, field_name: str,
@@ -1390,6 +1388,9 @@ class Receiver(Thread):
     def _handle_reply(self, reply: bufs.RootMessage) -> None:
         with self.qlock:
             request = self.req_queue.popleft()
+        # Consume the reply even when the caller has cancelled its future.
+        if not request.set_running_or_notify_cancel():
+            return
         if reply.HasField('error'):
             request.set_exception(TraceRmiError(reply.error.message))
         elif not reply.HasField(request.field_name):
