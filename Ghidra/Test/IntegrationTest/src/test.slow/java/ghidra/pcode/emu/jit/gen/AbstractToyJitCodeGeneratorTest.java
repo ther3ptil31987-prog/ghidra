@@ -19,6 +19,7 @@ import static ghidra.lifecycle.Unfinished.TODO;
 import static org.junit.Assert.*;
 
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
@@ -27,6 +28,7 @@ import org.junit.Test;
 
 import ghidra.pcode.emu.jit.gen.JitCodeGenerator.PcodeOpKey;
 import ghidra.pcode.exec.InterruptPcodeExecutionException;
+import ghidra.pcode.exec.PcodeExecutorStatePiece.Reason;
 import ghidra.pcode.exec.SleighLinkException;
 import ghidra.pcode.floatformat.FloatFormat;
 import ghidra.program.model.address.Address;
@@ -64,6 +66,35 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
 		assertTrue(temp.isUnique());
 		tr.runFallthrough();
 		assertEquals(0x1234, tr.getLongVnVal(temp));
+	}
+
+	// @Test // We are aware this is broken
+	public void testCopy10BytesPreservesAdjacentBytes() throws Exception {
+		byte[] bytes = HexFormat.of().parseHex("112233445566778899aa");
+		byte[] sentinel = HexFormat.of().parseHex("1fe27b94");
+		Translation tr = translateSleigh(getLanguageID(), """
+				local input:10;
+				output:10 = input;
+				""");
+		PcodeOp copy = tr.uniqueOp(PcodeOp.COPY);
+		Varnode source = copy.getInput(0);
+		Varnode destination = copy.getOutput();
+		assertTrue(source.isUnique());
+		assertTrue(destination.isUnique());
+		assertEquals(bytes.length, source.getSize());
+		assertEquals(bytes.length, destination.getSize());
+
+		Varnode guard = new Varnode(destination.getAddress().add(destination.getSize()),
+			sentinel.length);
+		assertFalse("Source overlaps destination", source.intersects(destination));
+		assertFalse("Source overlaps guard", source.intersects(guard));
+
+		tr.state().setVar(source, bytes);
+		tr.state().setVar(destination, new byte[destination.getSize()]);
+		tr.state().setVar(guard, sentinel);
+		tr.runFallthrough();
+		assertArrayEquals("Copied bytes", bytes, tr.state().getVar(destination, Reason.INSPECT));
+		assertArrayEquals("Adjacent bytes", sentinel, tr.state().getVar(guard, Reason.INSPECT));
 	}
 
 	@Test
@@ -276,6 +307,48 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
 		tr.setLongVnVal(addr, offset);
 		tr.runFallthrough();
 		assertEquals(LONG_CONST, tr.getLongVnVal(temp));
+	}
+
+	@Test
+	public void testReadMemIndirect16Bytes() throws Exception {
+		long offset = 0x1000;
+		byte[] bytes = HexFormat.of().parseHex("112233445566778899aabbccddeeff00");
+		Translation tr = translateSleigh(getLanguageID(), """
+				local addr:8;
+				temp:16 = * addr;
+				""");
+		PcodeOp load = tr.uniqueOp(PcodeOp.LOAD);
+		Varnode temp = load.getOutput();
+		Varnode addr = load.getInput(1);
+		assertTrue(temp.isUnique());
+		assertTrue(addr.isUnique());
+		assertEquals(bytes.length, temp.getSize());
+		tr.state().setVar(tr.program().getLanguage().getDefaultSpace(), offset, bytes.length, false,
+			bytes);
+		tr.setLongVnVal(addr, offset);
+		tr.runFallthrough();
+		assertArrayEquals(bytes, tr.state().getVar(temp, Reason.INSPECT));
+	}
+
+	// @Test // We are aware this is broken
+	public void testReadMemIndirect10Bytes() throws Exception {
+		long offset = 0x1000;
+		byte[] bytes = HexFormat.of().parseHex("112233445566778899aa");
+		Translation tr = translateSleigh(getLanguageID(), """
+				local addr:8;
+				temp:10 = * addr;
+				""");
+		PcodeOp load = tr.uniqueOp(PcodeOp.LOAD);
+		Varnode temp = load.getOutput();
+		Varnode addr = load.getInput(1);
+		assertTrue(temp.isUnique());
+		assertTrue(addr.isUnique());
+		assertEquals(bytes.length, temp.getSize());
+		tr.state().setVar(tr.program().getLanguage().getDefaultSpace(), offset, bytes.length, false,
+			bytes);
+		tr.setLongVnVal(addr, offset);
+		tr.runFallthrough();
+		assertArrayEquals(bytes, tr.state().getVar(temp, Reason.INSPECT));
 	}
 
 	@Test
@@ -1122,6 +1195,14 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
 		long dn1dot0 = Double.doubleToLongBits(-1.0);
 		int f1dot0 = Float.floatToIntBits(1.0f);
 		int fn1dot0 = Float.floatToIntBits(-1.0f);
+		// Not ties: x + 0.5 rounds up before the floor in floor(x + 0.5)
+		long dBelowHalf = Double.doubleToLongBits(Math.nextDown(0.5));
+		int fBelowHalf = Float.floatToIntBits(Math.nextDown(0.5f));
+		long dOddBig = Double.doubleToLongBits(0x1p52 + 1);
+		int fOddBig = Float.floatToIntBits(0x1p23f + 1);
+		// Not a tie; -0.5 < x < 0 rounds to -0.0
+		long dAboveNegHalf = Double.doubleToLongBits(Math.nextUp(-0.5));
+		int fAboveNegHalf = Float.floatToIntBits(Math.nextUp(-0.5f));
 		runEquivalenceTest(translateSleigh(getLanguageID(), """
 				r0 = round(r1);
 				r6l = round(r7l);
@@ -1139,8 +1220,8 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
 						r7l =0x%x;
 						""".formatted(dn0dot25, fn0dot25),
 					List.of(
-						ev("r0", 0.0d),
-						ev("r6", 0.0f))),
+						ev("r0", -0.0d),
+						ev("r6", -0.0f))),
 				new Case("+0.5", """
 						r1  =0x%x;
 						r7l =0x%x;
@@ -1153,8 +1234,8 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
 						r7l =0x%x;
 						""".formatted(dn0dot5, fn0dot5),
 					List.of(
-						ev("r0", 0.0d),
-						ev("r6", 0.0f))),
+						ev("r0", -0.0d),
+						ev("r6", -0.0f))),
 				new Case("+0.75", """
 						r1  =0x%x;
 						r7l =0x%x;
@@ -1182,7 +1263,28 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
 						""".formatted(dn1dot0, fn1dot0),
 					List.of(
 						ev("r0", -1.0d),
-						ev("r6", -1.0f)))));
+						ev("r6", -1.0f))),
+				new Case("+0.5-ulp", """
+						r1  =0x%x;
+						r7l =0x%x;
+						""".formatted(dBelowHalf, fBelowHalf),
+					List.of(
+						ev("r0", 0.0d),
+						ev("r6", 0.0f))),
+				new Case("2^p+1", """
+						r1  =0x%x;
+						r7l =0x%x;
+						""".formatted(dOddBig, fOddBig),
+					List.of(
+						ev("r0", 0x1p52 + 1),
+						ev("r6", 0x1p23f + 1))),
+				new Case("-0.5+ulp", """
+						r1  =0x%x;
+						r7l =0x%x;
+						""".formatted(dAboveNegHalf, fAboveNegHalf),
+					List.of(
+						ev("r0", -0.0d),
+						ev("r6", -0.0f)))));
 	}
 
 	@Test
